@@ -1,1 +1,14 @@
-PLUGINJSON_PLACEHOLDER
+{
+  "id": "power-meter",
+  "name": "功耗计",
+  "version": "1.7.1",
+  "description": "监测整机实时功耗（瓦）与累计耗电（度/kWh）。用电池=实测功率；插电=按 CPU 占用率估算（自动用电池期实测数据校准，越用越准）。GPU 走 NVML、屏幕按亮度折算。免管理员、零配置、零弹窗。",
+  "author": "Aix",
+  "license": "MIT",
+  "tags": ["power", "battery", "monitor"],
+  "api_version": 2,
+  "min_host_version": "2.3.0",
+  "package": "plugins/power-meter/power-meter.lwp",
+  "readme": "plugins/power-meter/README.md",
+  "logo": null
+}
