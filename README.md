@@ -27,6 +27,7 @@ WinIsland 的「设置 → 插件市场」只请求本仓库根目录的 **[inde
 |  | **开机时长**<br/>`uptime-clock` | 1.0.0 | zlwzk | 圆圈进度展示开机时长（24 小时一圈），展开显示 CPU 温度与开机记录 |
 | ![](plugins/pomodoro-island/logo.png) | **时钟岛**<br/>`pomodoro-island` | 1.0.0 | hitikem | 灵动岛上的番茄钟 + 随手倒计时：会漏沙会翻转的矢量沙漏，点击岛体打开白色控制台，自动记录今日完成情况。 |
 | ![](plugins/bluetooth-battery/logo.png) | **电量与音量**<br/>`bluetooth-battery` | 1.1.0 | zouyingfeng | 在灵动岛上显示已连接蓝牙设备的电量与系统音量；点岛体查看全部设备、音量并可手动刷新。 |
+|  | **功耗计**<br/>`power-meter` | 1.7.1 | Aix | 监测整机实时功耗（瓦）与累计耗电（度/kWh）。用电池=实测功率；插电=按 CPU 占用率估算（自动用电池期实测数据校准，越用越准）。GPU 走 NVML、屏幕按亮度折算。免管理员、零配置、零弹窗。 |
 | ![](plugins/hw-sensors/logo.png) | **硬件传感器**<br/>`hw-sensors` | 1.1.1 | Starry-AXQG | 全能且更现代化的硬件传感器插件，一个卡片分区显示CPU、GPU、内存、显存（本地AI占用多少随时可见，展开支持显示多显卡）的占用、温度、功耗，显示网卡的上下传信息（网速小数位数智能控制，按需取长），显示笔记本电池电量，电池损耗，整机功耗。 |
 | ![](plugins/hw-monitor/logo.png) | **硬件监控**<br/>`hw-monitor` | 1.0.3 | WinIsland | 常驻硬件信息：小岛显示 CPU/GPU/网络/帧率，大岛显示前台窗口 FPS、CPU、GPU 与上下传速度 |
 | ![](plugins/device-island/logo.png) | **设备插拔岛**<br/>`device-island` | 1.0.0 | luolangaga | 插 U 盘 / 耳机 / 手柄时岛上自动冒出；展开逐台列出当前设备，带「打开」「安全弹出」 |
