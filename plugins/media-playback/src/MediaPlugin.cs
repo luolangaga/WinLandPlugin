@@ -114,6 +114,8 @@ public sealed class MediaPlugin : IslandPluginBase
     protected override Task OnShutdownAsync()
     {
         _shuttingDown = true;
+        _gap = null;
+        ++_refreshVersion;
         UnsubscribeManager();
         _manager = null;
 
@@ -181,8 +183,84 @@ public sealed class MediaPlugin : IslandPluginBase
         }
     }
 
+    // Keep the same view attached across short SMTC session/metadata gaps.
+    // One deadline per gap: repeated notifications must not postpone real stops.
+    private object? _gap;
+    private bool _retryingTitle;
+
+    private void OnMissingMedia()
+    {
+        if (_shuttingDown) return;
+        if (!_enabled || !_live) { HideMedia(); return; }
+        if (_gap != null) return;
+        Log.Debug("切歌保护：保留当前卡片");
+        _gap = new object();
+        _ = CheckGapAsync(_gap);
+    }
+
+    private void CancelGap()
+    {
+        if (_gap == null) return;
+        _gap = null;
+        Log.Debug("切歌保护：原位恢复");
+    }
+
+    private async Task CheckGapAsync(object gap)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        int checks = 0;
+        while (_gap == gap && !_shuttingDown)
+        {
+            await Task.Delay(checks++ == 0 ? 350 : 850);
+            if (_gap != gap || _shuttingDown) return;
+            await RebindAsync();
+            if (_gap != gap || _shuttingDown) return;
+            // A concurrent refresh may be awaiting metadata or artwork.
+            // Never let an expired timer detach a playing/paused session.
+            var status = ReadStatus();
+            if (status is GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                or GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+            {
+                CancelGap();
+                return;
+            }
+            if (_rebinding || !ShouldHide(status, clock.Elapsed)) continue;
+            Log.Debug($"切歌保护：确认无播放，状态 {status}，已等待 {clock.ElapsedMilliseconds}ms");
+            HideMedia();
+            return;
+        }
+    }
+
+    private GlobalSystemMediaTransportControlsSessionPlaybackStatus? ReadStatus()
+    {
+        try { return _session?.GetPlaybackInfo()?.PlaybackStatus; }
+        catch { return null; }
+    }
+
+    internal static bool ShouldHide(GlobalSystemMediaTransportControlsSessionPlaybackStatus? status, TimeSpan elapsed)
+        => status switch
+        {
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing or
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused => false,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus.Changing => elapsed.TotalSeconds >= 15,
+            _ => elapsed.TotalSeconds >= 6
+        };
+
+    private void HideMedia()
+    {
+        _gap = null;
+        StatusText = _enabled ? "当前没有活动的媒体会话" : "模块已停用";
+        _levelMonitor?.Stop();
+        if (!_live) return;
+        CloseSpotlight();
+        Log.Debug("媒体卡片已撤下");
+        SetLive(false);
+    }
+
     private void SetLive(bool show)
     {
+        if (show) CancelGap();
+        if (_live == show) { RefreshPriority(); return; }
         _live = show;
         RefreshPriority();
         SetContent(show ? _content : null);
@@ -465,7 +543,7 @@ public sealed class MediaPlugin : IslandPluginBase
     private void RefreshPlaybackOnly()
     {
         var session = _session;
-        if (!_enabled || session == null)
+        if (!_enabled || session == null || _gap != null)
         {
             _ = RefreshAsync();
             return;
@@ -501,10 +579,7 @@ public sealed class MediaPlugin : IslandPluginBase
 
         if (!_enabled || session == null)
         {
-            StatusText = _enabled ? "当前没有活动的媒体会话" : "模块已停用";
-            _levelMonitor?.Stop();
-            CloseSpotlight();
-            SetLive(false);
+            OnMissingMedia();
             return;
         }
 
@@ -515,16 +590,23 @@ public sealed class MediaPlugin : IslandPluginBase
                 or GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused;
             if (!active)
             {
-                StatusText = "当前没有活动的媒体会话";
-                _levelMonitor?.Stop();
-                CloseSpotlight();
-                SetLive(false);
+                OnMissingMedia();
                 return;
             }
 
+            CancelGap();
             var props = await session.TryGetMediaPropertiesAsync();
             if (version != _refreshVersion) return;
 
+            if (_live && string.IsNullOrWhiteSpace(props.Title) && !_retryingTitle)
+            {
+                await Task.Delay(450);
+                if (version != _refreshVersion || _shuttingDown) return;
+                _retryingTitle = true;
+                try { await RefreshAsync(); }
+                finally { _retryingTitle = false; }
+                return;
+            }
             _vm.Title = string.IsNullOrWhiteSpace(props.Title) ? "未知曲目" : MediaMetadata.Title(props.Title);
             _vm.Artist = string.IsNullOrWhiteSpace(props.Artist) ? session.SourceAppUserModelId : props.Artist;
             _vm.AlbumTitle = props.AlbumTitle ?? "";
@@ -545,14 +627,16 @@ public sealed class MediaPlugin : IslandPluginBase
             var trackKey = $"{_vm.Title}\n{_vm.Artist}";
             if (trackKey != _thumbTrackKey || _vm.Thumbnail == null)
             {
-                _thumbTrackKey = trackKey;
                 await LoadThumbnailAsync(props, version);
+                if (version == _refreshVersion) _thumbTrackKey = trackKey;
             }
         }
-        catch
+        catch (Exception ex)
         {
-            CloseSpotlight();
-            SetLive(false);
+            if (version != _refreshVersion || _shuttingDown) return;
+            Log.Debug($"媒体更新失败：{ex.GetType().Name} 0x{ex.HResult:X8}");
+            if (session == _session && IsActive(session)) { CancelGap(); return; }
+            OnMissingMedia();
         }
     }
 

@@ -18,6 +18,10 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     readonly IIslandTheme theme;
     readonly Grid root = new();
     readonly Border cover = new() { CornerRadius = new(8), Width = 32, Height = 32, VerticalAlignment = VerticalAlignment.Center };
+    readonly Image previousCover = new() { Stretch = Stretch.UniformToFill, IsHitTestVisible = false, Opacity = 0 };
+    readonly ScaleTransform coverZoom = new();
+    DateTimeOffset? outgoing, incoming, coverStart;
+    bool waitingForLines;
     readonly Image image = new() { Stretch = Stretch.UniformToFill };
     readonly TextBlock title = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 16 };
     readonly TextBlock artist = new() { FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -55,6 +59,21 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     readonly Ellipse[] glows = new Ellipse[3];
     readonly ScaleTransform[] rowScales = new ScaleTransform[3];
     readonly DispatcherQueueTimer timer;
+    int frameMs = 16;
+    void FrameInterval(int ms)
+    {
+        if (frameMs == ms) return;
+        frameMs = ms;
+        timer.Interval = TimeSpan.FromMilliseconds(ms);
+    }
+    void PrepareMorph()
+    {
+        FrameInterval(16);
+        UpdateProgress();
+        elapsed.Text = vm.PositionText;
+        RenderExpanded(vm.Position.TotalSeconds + vm.LyricsOffsetSeconds);
+    }
+    readonly Microsoft.UI.Composition.Visual[] glowVisuals = new Microsoft.UI.Composition.Visual[3];
     readonly double[] glowEnergy = new double[3];
     IReadOnlyList<LyricLine>? lines;
     CancellationTokenSource? fetch;
@@ -64,6 +83,9 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     double morph, from, target, morphMs;
     DateTimeOffset morphStart, lastFrame, lastTimeline, positionSample;
     bool morphing, dragging, disposed;
+    double lastTransition = double.NaN, lastShift = double.NaN;
+    bool? glowVisible;
+    TextBlock? compactMeasure, expandedMeasure;
     readonly bool large;
     readonly Button prevSession, nextSession;
 
@@ -86,8 +108,15 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
             var faded = colors[i]; faded.A = (byte)(i == 0 ? 64 : 48);
             brush.GradientStops.Add(new GradientStop { Color = faded, Offset = .3 });
             faded.A = 0; brush.GradientStops.Add(new GradientStop { Color = faded, Offset = i == 0 ? .75 : i == 1 ? .7 : .65 });
-            glows[i] = new Ellipse { Fill = brush, RenderTransformOrigin = i == 0 ? new(.3, .5) : i == 1 ? new(.7, .4) : new(.5, .7), RenderTransform = new ScaleTransform(), HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
-            glowLayer.Children.Add(glows[i]);
+            var ellipse = glows[i] = new Ellipse { Fill = brush, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
+            glowLayer.Children.Add(ellipse);
+            // Preserve XAML gradient stops and pivot ratios. Update only the compositor
+            // transform and opacity, without invalidating the XAML tree on every beat.
+            var visual = glowVisuals[i] = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(ellipse);
+            var pivot = i == 0 ? new Point(.3,.5) : i == 1 ? new Point(.7,.4) : new Point(.5,.7);
+            ellipse.SizeChanged += (_, e) => visual.CenterPoint = new(
+                (float)(pivot.X * e.NewSize.Width), (float)(pivot.Y * e.NewSize.Height), 0);
+            visual.Opacity = 0;
         }        var header = new Grid { ColumnSpacing = 0 };
         header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
@@ -104,7 +133,10 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         expandedViewport.SizeChanged += (_, _) => { expandedViewport.Clip = new RectangleGeometry { Rect = new(0, 0, Math.Max(0, expandedViewport.ActualWidth), 72) }; if (!morphing && morph > .99) RebuildExpanded(); };
         var coverContent = new Grid();
         coverContent.Children.Add(new FontIcon { Glyph = "\uE8D6", FontSize = 18, Foreground = secondary });
-        coverContent.Children.Add(image); cover.Child = coverContent; header.Children.Add(cover);
+        coverContent.Children.Add(image);
+        coverContent.Children.Add(previousCover);
+        cover.RenderTransformOrigin = new(.5, .5);
+        cover.RenderTransform = coverZoom; cover.Child = coverContent; header.Children.Add(cover);
         var textArea = new Grid { Margin = new(10, 0, 0, 0) }; Grid.SetColumn(textArea, 1); header.Children.Add(textArea);
         metadata.Children.Add(title); metadata.Children.Add(artist); metadata.Children.Add(sourceApp);
         textArea.Children.Add(metadata);
@@ -151,7 +183,7 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         vm.PropertyChanged += Changed;
         timer = DispatcherQueue.CreateTimer(); timer.Interval = TimeSpan.FromMilliseconds(16); timer.Tick += Tick;
         Loaded += (_, _) => { lastFrame = DateTimeOffset.UtcNow; timer.Start(); Update(); };
-        Unloaded += (_, _) => timer.Stop();
+        Unloaded += (_, _) => { timer.Stop(); FinishSwitch(); };
         SizeChanged += (_, _) => ApplyClip(); lyricViewport.SizeChanged += (_, _) => ApplyClip();
         prevSession.Visibility = nextSession.Visibility = vm.SwitcherVisibility;
         ApplyMorph(spotlight ? 1 : 0); Update();
@@ -166,7 +198,7 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     public UIElement View => this;
     public void AnimateToExpanded(TimeSpan d) => StartMorph(1, d);
     public void AnimateToCompact(TimeSpan d) => StartMorph(0, d);
-    void StartMorph(double t, TimeSpan d) { CaptureSharedLyrics(); from = morph; target = large ? 1 : t; morphMs = Math.Max(1, d.TotalMilliseconds); morphStart = DateTimeOffset.UtcNow; morphing = true; timer.Start(); }
+    void StartMorph(double t, TimeSpan d) { FinishSwitch(); PrepareMorph(); CaptureSharedLyrics(); from = morph; target = large ? 1 : t; morphMs = Math.Max(1, d.TotalMilliseconds); morphStart = DateTimeOffset.UtcNow; morphing = true; timer.Start(); }
     void ApplyMorph(double p)
     {
         morph = p; double q = Math.Clamp(p, 0, 1);
@@ -185,10 +217,110 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         metadataMotion.Y = 8 * (1 - q);
         root.Padding = new(8 + 8 * q, 2 + 8 * q, 14 + 2 * q, 2 + 6 * q);
     }
-    void Changed(object? sender, PropertyChangedEventArgs args) { if (args.PropertyName == nameof(vm.Position)) positionSample = DateTimeOffset.UtcNow; if (!disposed) Update(); }
+    void Changed(object? sender, PropertyChangedEventArgs args)
+    {
+        if (disposed) return;
+        // Position and Duration already update their derived properties synchronously.
+        if (args.PropertyName is nameof(vm.Progress) or nameof(vm.PositionText)) return;
+        if (outgoing != null) return;
+        if (args.PropertyName is nameof(vm.IsPlaying) or nameof(vm.GlowEnabled) or nameof(vm.LyricsOffsetSeconds))
+            FrameInterval(16);
+        if (IsLoaded && !morphing && title.Text.Length != 0 &&
+            (args.PropertyName == nameof(vm.Title) && vm.Title != title.Text ||
+             args.PropertyName == nameof(vm.Artist) && vm.Artist != artist.Text))
+        {
+            FrameInterval(16);
+            outgoing = DateTimeOffset.UtcNow;
+            incoming = null;
+            waitingForLines = true;
+            fetch?.Cancel();
+            return;
+        }
+        if (args.PropertyName == nameof(vm.Position))
+        {
+            positionSample = DateTimeOffset.UtcNow;
+            if (lines != null || positionSample < retryLyrics)
+            {
+                bool showProgress = morphing || morph > 0 || dragging;
+                if (showProgress) elapsed.Text = vm.PositionText;
+                if (!dragging)
+                {
+                    progressValue = vm.Progress;
+                    if (showProgress) UpdateProgress();
+                }
+                UpdateLines();
+                return;
+            }
+        }
+        Update();
+    }
+    void SyncCover()
+    {
+        if (ReferenceEquals(image.Source, vm.Thumbnail)) return;
+        previousCover.Source = image.Source;
+        image.Source = vm.Thumbnail;
+        FrameInterval(16);
+        coverStart = DateTimeOffset.UtcNow;
+        PaintCover(0);
+    }
+
+    void PaintCover(double t)
+    {
+        double f = 1 - (1 - t) * (1 - t) * (1 - t);
+        previousCover.Opacity = 1 - f;
+        image.Opacity = previousCover.Source == null ? f : 1;
+        coverZoom.ScaleX = coverZoom.ScaleY = .965 + .035 * f;
+        if (t >= 1) { previousCover.Source = null; coverStart = null; }
+    }
+
+    void PaintText(double alpha, double y)
+    {
+        double q = Math.Clamp(morph, 0, 1);
+        lyricViewport.Opacity = (1 - q) * alpha;
+        metadata.Opacity = expandedViewport.Opacity = q * alpha;
+        compactMotion.Y = -4 * q + y;
+        expandedMotion.Y = 4 * (1 - q) + y;
+        metadataMotion.Y = 8 * (1 - q) + y;
+    }
+
+    void FinishSwitch()
+    {
+        bool pending = outgoing != null;
+        if (pending || incoming != null) PaintText(1, 0);
+        incoming = outgoing = null;
+        waitingForLines = false;
+        if (pending && !disposed) { track = ""; Update(); }
+        if (coverStart != null) PaintCover(1);
+    }
+
+    void AdvanceSwitch(DateTimeOffset now)
+    {
+        if (outgoing is {} start)
+        {
+            double t = Math.Clamp((now - start).TotalMilliseconds / 96, 0, 1);
+            PaintText(1 - t * t, -4 * t * t);
+            if (t >= 1)
+            {
+                outgoing = null;
+                incoming = now;
+                track = "";
+                Update();
+            }
+        }
+        if (incoming is {} enter)
+        {
+            double t = Math.Clamp((now - enter).TotalMilliseconds / 208, 0, 1);
+            double rest = (1 - t) * (1 - t) * (1 - t);
+            PaintText(1 - rest, 6 * rest);
+            if (t >= 1) incoming = null;
+        }
+        if (coverStart is {} art)
+            PaintCover(Math.Clamp((now - art).TotalMilliseconds / 256, 0, 1));
+    }
+
     void Update()
     {
-        title.Text = vm.Title; artist.Text = vm.Artist; sourceApp.Text = vm.SourceAppName; image.Source = vm.Thumbnail; playIcon.Glyph = vm.PlayPauseGlyph;
+        title.Text = vm.Title; artist.Text = vm.Artist; sourceApp.Text = vm.SourceAppName; SyncCover(); playIcon.Glyph = vm.PlayPauseGlyph;
         prevSession.Visibility = nextSession.Visibility = vm.SwitcherVisibility;
         elapsed.Text = vm.PositionText; duration.Text = vm.DurationText;
         if (!dragging) { progressValue = vm.Progress; UpdateProgress(); }
@@ -209,6 +341,14 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
                 lines = result == null ? null : CompactLyrics.Build(result, vm.Duration, FitsEnglish);
                 retryLyrics = lines is { Count: > 0 } ? DateTimeOffset.MaxValue : DateTimeOffset.UtcNow.AddSeconds(20);
                 index = -2; UpdateLines();
+                if (waitingForLines && lines is { Count: > 0 } && IsLoaded && !morphing)
+                {
+                    // Soften the asynchronous replacement of the temporary track title.
+                    FrameInterval(16);
+                    incoming = DateTimeOffset.UtcNow.AddMilliseconds(-55);
+                    AdvanceSwitch(DateTimeOffset.UtcNow);
+                }
+                waitingForLines = false;
             }
         }
         catch (OperationCanceledException) { }
@@ -226,7 +366,8 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     }
     bool FitsEnglish(string text)
     {
-        var measure = new TextBlock { Text = text, FontSize = 12, FontFamily = rows[0].FontFamily };
+        var measure = compactMeasure ??= new TextBlock { FontSize = 12 };
+        measure.FontFamily = rows[0].FontFamily; measure.Text = text;
         measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         return measure.DesiredSize.Width <= Math.Clamp(lyricViewport.ActualWidth - 2, 160, 214);
     }
@@ -235,6 +376,7 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         int next = CompactLyrics.ActiveIndex(lines, vm.Position + TimeSpan.FromSeconds(vm.LyricsOffsetSeconds));
         if (next == index) return;
 
+        lastTransition = double.NaN;
         index = next;
 
         if (lines is { Count: > 0 })
@@ -248,8 +390,17 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     void Tick(DispatcherQueueTimer sender, object args)
     {
         if (disposed) return;
-        foreach (var row in rows) row.Opacity = 1; title.Opacity = artist.Opacity = 1;
-        for (int i = 0; i < expandedRows.Length; i++) expandedRows[i].Opacity = i == 0 ? .55 : i == 3 ? .65 : 1;
+        // The final morph frame also restores every shared lyric destination.
+        if (outgoing != null || incoming != null || coverStart != null)
+            AdvanceSwitch(DateTimeOffset.UtcNow);
+        if (outgoing != null) return;
+        bool sharedFrame = morphing;
+        if (sharedFrame)
+        {
+            lastTransition = lastShift = double.NaN;
+            foreach (var row in rows) row.Opacity = 1;
+            title.Opacity = artist.Opacity = 1;
+        }
         var now = DateTimeOffset.UtcNow;
         if (morphing)
         {
@@ -267,13 +418,28 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
             double t = Math.Clamp((displayed - nextTime + .32) / .32, 0, 1);
             transition = t * t * (3 - 2 * t);
         }
-        for (int i = 0; i < rows.Length; i++) lineTransforms[i].Y = i * 18 - 18 * transition;
-        rows[0].Opacity = 1 - transition;
-        rowScales[1].ScaleX = rowScales[1].ScaleY = (10 + 2 * transition) / 12;
-        var color = secondary.Color; color.A = (byte)(170 + 70 * transition); transitionBrush.Color = color; rows[1].Foreground = transitionBrush;
-        RenderExpanded(displayed);
-        RenderSharedLyrics();
-        if ((now - lastFrame).TotalMilliseconds >= 33) { lastFrame = now; DrawGlow(); }
+        if (transition != lastTransition)
+        {
+            lastTransition = transition;
+            for (int i = 0; i < rows.Length; i++) lineTransforms[i].Y = i * 18 - 18 * transition;
+            rows[0].Opacity = 1 - transition;
+            rowScales[1].ScaleX = rowScales[1].ScaleY = (10 + 2 * transition) / 12;
+            var color = secondary.Color; color.A = (byte)(170 + 70 * transition); transitionBrush.Color = color; rows[1].Foreground = transitionBrush;
+        }
+        if (morph > 0 || sharedFrame) RenderExpanded(displayed);
+        if (sharedFrame) RenderSharedLyrics();
+        bool glow = vm.IsPlaying && vm.GlowEnabled;
+        if ((glow || glowVisible != false) && (now - lastFrame).TotalMilliseconds >= 33)
+        {
+            lastFrame = now;
+            DrawGlow();
+        }
+        // Enter full cadence before the 320 ms compact lyric transition.
+        // Expanded lyrics have independent timing, so keep their full cadence.
+        bool animating = morphing || outgoing != null || incoming != null || coverStart != null ||
+            (vm.IsPlaying && (morph > 0 || (lines != null && index >= 0 &&
+             index + 1 < lines.Count && lines[index + 1].Time.TotalSeconds - displayed <= .44)));
+        FrameInterval(animating ? 16 : glow ? 34 : vm.IsPlaying ? 66 : 200);
     }    void CaptureSharedLyrics()
     {
         if (!morphing)
@@ -318,7 +484,8 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         double width = Math.Max(100, expandedViewport.ActualWidth - 2);
         if (Math.Abs(width - expandedWidth) < 1 && expandedLines != null) return;
         expandedWidth = width;
-        var measure = new TextBlock { FontSize = 13, FontFamily = title.FontFamily };
+        var measure = expandedMeasure ??= new TextBlock { FontSize = 13 };
+        measure.FontFamily = title.FontFamily;
         bool Fits(string text) { measure.Text = text; measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity)); return measure.DesiredSize.Width <= width; }
         expandedLines = rawLines == null ? null : ExpandedLyrics.Build(rawLines, vm.Duration, Fits);
         expandedIndex = -2;
@@ -328,6 +495,7 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         int current = CompactLyrics.ActiveIndex(expandedLines, TimeSpan.FromSeconds(Math.Max(0, displayed)));
         if (current != expandedIndex)
         {
+            lastShift = double.NaN;
             expandedIndex = current;
             for (int i = 0; i < expandedRows.Length; i++)
             {
@@ -346,6 +514,8 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
             // Quintic easing keeps speed and acceleration continuous at both ends.
             shift = t * t * t * (t * (t * 6 - 15) + 10);
         }
+        if (shift == lastShift) return;
+        lastShift = shift;
         for (int i = 0; i < expandedRows.Length; i++)
         {
             expandedTransforms[i].Y = i * 18 - 18 * shift;
@@ -358,17 +528,21 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
         }
     }    void DrawGlow()
     {
-        double w = root.ActualWidth, h = root.ActualHeight;
-        if (w <= 0 || h <= 0) return;
-        double[] bands = { levels?.Bass ?? 0, levels?.Mid ?? 0, levels?.Treble ?? 0 };
+
+        bool visible = vm.IsPlaying && vm.GlowEnabled;
+        bool changed = glowVisible != visible;
+        glowVisible = visible;
+        ReadOnlySpan<double> bands = stackalloc double[] { levels?.Bass ?? 0, levels?.Mid ?? 0, levels?.Treble ?? 0 };
         for (int i = 0; i < glows.Length; i++)
         {
             double signal = vm.IsPlaying && vm.GlowEnabled ? Math.Clamp(bands[i], 0, 1) : 0;
+            double previous = glowEnergy[i];
             glowEnergy[i] += (signal - glowEnergy[i]) * (i == 0 ? .45 : i == 1 ? .40 : .38);
     
-            var scale = (ScaleTransform)glows[i].RenderTransform;
-            scale.ScaleX = scale.ScaleY = (i == 0 ? .50 : i == 1 ? .45 : .40) + glowEnergy[i] * (i == 0 ? 1.8 : i == 1 ? 1.4 : 1);
-            glows[i].Opacity = vm.GlowEnabled && vm.IsPlaying ? (i == 0 ? .40 : i == 1 ? .35 : .30) + glowEnergy[i] * (i == 0 ? .60 : i == 1 ? .55 : .50) : 0;
+            if (!changed && (!visible || previous == glowEnergy[i])) continue;
+            var scale = (float)((i == 0 ? .50 : i == 1 ? .45 : .40) + glowEnergy[i] * (i == 0 ? 1.8 : i == 1 ? 1.4 : 1));
+            glowVisuals[i].Scale = new(scale, scale, 1);
+            glowVisuals[i].Opacity = visible ? (float)((i == 0 ? .40 : i == 1 ? .35 : .30) + glowEnergy[i] * (i == 0 ? .60 : i == 1 ? .55 : .50)) : 0;
         }
     }    void ApplyClip()
     {
@@ -377,13 +551,15 @@ internal sealed class MediaIslandView : UserControl, IMorphView, IDisposable
     }
     void ApplyTheme()
     {
+        lastTransition = double.NaN;
         byte v = theme.IsLight ? (byte)0 : (byte)255;
         foreground.Color = Windows.UI.Color.FromArgb(240, v, v, v); secondary.Color = Windows.UI.Color.FromArgb(170, v, v, v); muted.Color = Windows.UI.Color.FromArgb(30, v, v, v);
         dividerBrush.Color = Windows.UI.Color.FromArgb(100, v, v, v);
         title.Foreground = foreground; artist.Foreground = sourceApp.Foreground = elapsed.Foreground = duration.Foreground = secondary; cover.Background = muted; playIcon.Foreground = foreground;
     }
-    public void Dispose() { if (disposed) return; disposed = true; timer.Stop(); fetch?.Cancel(); fetch?.Dispose(); vm.PropertyChanged -= Changed; theme.Changed -= ApplyTheme; }
+    public void Dispose() { if (disposed) return; disposed = true; timer.Stop(); FinishSwitch(); fetch?.Cancel(); fetch?.Dispose(); vm.PropertyChanged -= Changed; theme.Changed -= ApplyTheme; }
 }
+
 
 
 

@@ -148,6 +148,14 @@ internal sealed class AudioLevelMonitor : IDisposable
 
     private void CaptureLoop()
     {
+        // Recreate the client if the endpoint rejects event-driven loopback.
+        if (!Capture(true) && _running) Capture(false);
+    }
+
+    private bool Capture(bool events)
+    {
+        using var ready = events ? new AutoResetEvent(false) : null;
+        IntPtr pMixFormat = IntPtr.Zero;
         WinAudioNative.CoInitializeEx(IntPtr.Zero, WinAudioNative.COINIT_MULTITHREADED);
 
         try
@@ -162,7 +170,7 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = $"CoCreateInstance 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             var enumerator = Marshal.GetObjectForIUnknown(pEnum) as IMMDeviceEnumerator;
             Marshal.Release(pEnum);
@@ -171,7 +179,7 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = "MMDeviceEnumerator QI 失败";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             AudioLog.Write("MMDeviceEnumerator 创建成功");
 
@@ -182,7 +190,7 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = $"GetDefaultAudioEndpoint 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             var device = Marshal.GetObjectForIUnknown(pDevice) as IMMDevice;
             Marshal.Release(pDevice);
@@ -191,7 +199,7 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = "IMMDevice QI 失败";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             AudioLog.Write("默认渲染设备获取成功");
 
@@ -203,7 +211,7 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = $"Activate(IAudioClient) 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             var audioClient = Marshal.GetObjectForIUnknown(pAudioClient) as IAudioClient;
             Marshal.Release(pAudioClient);
@@ -212,18 +220,18 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = "IAudioClient QI 失败";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             AudioLog.Write("IAudioClient 激活成功");
 
             // 4. GetMixFormat
-            hr = audioClient.GetMixFormat(out IntPtr pMixFormat);
+            hr = audioClient.GetMixFormat(out pMixFormat);
             if (hr != 0)
             {
                 Status = $"GetMixFormat 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             var wfx = Marshal.PtrToStructure<WAVEFORMATEX>(pMixFormat);
             int channels = wfx.nChannels;
@@ -235,14 +243,17 @@ internal sealed class AudioLevelMonitor : IDisposable
             // 5. Initialize (loopback)
             hr = audioClient.Initialize(
                 WinAudioNative.AUDCLNT_SHAREMODE_SHARED,
-                WinAudioNative.AUDCLNT_STREAMFLAGS_LOOPBACK,
+                WinAudioNative.AUDCLNT_STREAMFLAGS_LOOPBACK | (events ? 0x00040000 : 0),
                 0, 0, pMixFormat, IntPtr.Zero);
+            if (hr == 0 && ready != null)
+                hr = audioClient.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
+            if (events && hr != 0) return false;
             if (hr != 0)
             {
                 Status = $"Initialize 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             AudioLog.Write("Loopback 初始化成功");
 
@@ -254,7 +265,7 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = $"GetService(IAudioCaptureClient) 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             var captureClient = Marshal.GetObjectForIUnknown(pCapture) as IAudioCaptureClient;
             Marshal.Release(pCapture);
@@ -263,18 +274,19 @@ internal sealed class AudioLevelMonitor : IDisposable
                 Status = "IAudioCaptureClient QI 失败";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             AudioLog.Write("IAudioCaptureClient 获取成功");
 
             // 7. Start
             hr = audioClient.Start();
+            if (events && hr != 0) return false;
             if (hr != 0)
             {
                 Status = $"Start 失败 hr=0x{hr:X8}";
                 AudioLog.Write(Status);
                 _running = false;
-                return;
+                return true;
             }
             Status = "捕获中";
             AudioLog.Write("捕获开始！");
@@ -282,6 +294,7 @@ internal sealed class AudioLevelMonitor : IDisposable
             float bassAlpha = 1f - (float)Math.Exp(-2 * Math.PI * 200 / sampleRate);
             float midAlpha = 1f - (float)Math.Exp(-2 * Math.PI * 2000 / sampleRate);
 
+            AudioLog.Write(events ? "音频采集：事件驱动" : "音频采集：兼容轮询");
             while (_running)
             {
                 uint packetFrames;
@@ -304,7 +317,17 @@ internal sealed class AudioLevelMonitor : IDisposable
                     captureClient.GetNextPacketSize(out packetFrames);
                 }
 
-                Thread.Sleep(8);
+                if (ready == null) Thread.Sleep(8);
+                else if (!ready.WaitOne(50) && _running)
+                {
+                    // Some drivers accept an event handle but fail to signal it.
+                    captureClient.GetNextPacketSize(out uint pending);
+                    if (pending > 0 && !ready.WaitOne(2))
+                    {
+                        audioClient.Stop();
+                        return false;
+                    }
+                }
             }
 
             audioClient.Stop();
@@ -318,8 +341,10 @@ internal sealed class AudioLevelMonitor : IDisposable
         }
         finally
         {
+            if (pMixFormat != IntPtr.Zero) Marshal.FreeCoTaskMem(pMixFormat);
             WinAudioNative.CoUninitialize();
         }
+        return true;
     }
 
     private unsafe void ProcessBuffer(IntPtr pData, int numFrames, int channels,
@@ -330,26 +355,34 @@ internal sealed class AudioLevelMonitor : IDisposable
 
         if (bytesPerSample == 4)
         {
+            float low = _bassLp, high = _midLp;
             float* p = (float*)pData;
             for (int i = 0; i < numFrames; i++)
             {
-                float s = 0;
-                for (int c = 0; c < channels; c++)
-                    s += p[i * channels + c];
-                s /= channels;
+                float s;
+                if (channels == 2)
+                    s = (p[2 * i] + p[2 * i + 1]) * .5f;
+                else
+                {
+                    s = 0;
+                    for (int c = 0; c < channels; c++) s += p[i * channels + c];
+                    s /= channels;
+                }
 
-                _bassLp += bassAlpha * (s - _bassLp);
-                _midLp += midAlpha * (s - _midLp);
+                low += bassAlpha * (s - low);
+                high += midAlpha * (s - high);
 
-                float bass = _bassLp;
-                float mid = _midLp - _bassLp;
-                float treble = s - _midLp;
+                float bass = low;
+                float mid = high - low;
+                float treble = s - high;
 
                 bassSum += bass * bass;
                 midSum += mid * mid;
                 trebleSum += treble * treble;
                 n++;
             }
+            _bassLp = low;
+            _midLp = high;
         }
         else if (bytesPerSample == 2)
         {
