@@ -1,0 +1,14 @@
+{
+  "id": "print-progress",
+  "name": "打印进度",
+  "version": "1.1.0",
+  "entry_dll": "PrintProgress.dll",
+  "api_version": 2,
+  "min_host_version": "2.4.0",
+  "description": "有打印任务时在灵动岛上显示文档名和进度，展开可看打印机、已打印页数、进度条与排队任务数；打印结束自动收起，并可按设置弹出完成 / 取消 / 出错提示。",
+  "author": "zouyingfeng",
+  "icon_glyph": "\uE749",
+  "homepage": "https://github.com/zouyingfeng/winland-print-progress",
+  "license": "MIT",
+  "tags": ["printer", "print", "progress", "utility"]
+}
