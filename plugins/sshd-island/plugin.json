@@ -1,0 +1,14 @@
+{
+  "id": "sshd-island",
+  "name": "SSH 岛",
+  "version": "0.1.0",
+  "entry_dll": "SshdIsland.dll",
+  "api_version": 2,
+  "min_host_version": "2.3.0",
+  "description": "SSH 登录提醒：连接期间常驻，展开看来源/账号/方式/时长，断开后显示结束",
+  "author": "Sisyphe42",
+  "homepage": "https://github.com/Sisyphe42/sshd-island",
+  "icon_glyph": "\uE71B",
+  "license": "MIT",
+  "tags": ["ssh", "network"]
+}
